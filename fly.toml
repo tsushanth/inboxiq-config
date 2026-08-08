@@ -1,0 +1,24 @@
+app = "inboxiq-config"
+primary_region = "sjc"
+
+[build]
+
+[env]
+  PORT = "8080"
+  DB_PATH = "/data/inboxiq-config.db"
+
+[[mounts]]
+  source = "inboxiq_config_data"
+  destination = "/data"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = true
+  auto_start_machines = true
+  min_machines_running = 0
+
+[[vm]]
+  memory = "256mb"
+  cpu_kind = "shared"
+  cpus = 1
