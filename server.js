@@ -1,6 +1,7 @@
 import express from 'express';
 import Database from 'better-sqlite3';
 import fs from 'fs';
+import rateLimit from 'express-rate-limit';
 
 const DB_PATH = process.env.DB_PATH || '/data/inboxiq-config.db';
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN;
@@ -32,6 +33,7 @@ db.exec(`
 `);
 
 const app = express();
+app.set('trust proxy', 1); // behind fly-proxy — needed for rate-limit to key off the real client IP
 app.use(express.json());
 
 function requireAdmin(req, res, next) {
@@ -41,13 +43,23 @@ function requireAdmin(req, res, next) {
   next();
 }
 
+const MAX_FIELD_LEN = 128;
+function isValidField(value) {
+  return typeof value === 'string' && value.length > 0 && value.length <= MAX_FIELD_LEN;
+}
+
+// Generous limits — this is telemetry from a background worker, not user-facing traffic,
+// but the endpoints are unauthenticated so still need a ceiling against abuse/bugs.
+const publicLimiter = rateLimit({ windowMs: 60_000, limit: 30, standardHeaders: true, legacyHeaders: false });
+const adminLimiter = rateLimit({ windowMs: 60_000, limit: 20, standardHeaders: true, legacyHeaders: false });
+
 // App calls this before/after an MMS send attempt to check for a known-good
 // strategy for this device+carrier combo. No message content is ever involved —
 // only the device model and carrier (MCC/MNC) fingerprint.
-app.get('/mms-strategy', (req, res) => {
+app.get('/mms-strategy', publicLimiter, (req, res) => {
   const { device, carrier } = req.query;
-  if (!device || !carrier) {
-    return res.status(400).json({ error: 'device and carrier query params required' });
+  if (!isValidField(device) || !isValidField(carrier)) {
+    return res.status(400).json({ error: 'device and carrier query params required (max 128 chars)' });
   }
   const row = db
     .prepare('SELECT strategy_id, confidence, updated_at FROM device_strategy_config WHERE device_model = ? AND carrier = ?')
@@ -58,10 +70,10 @@ app.get('/mms-strategy', (req, res) => {
 
 // App reports the outcome of every MMS send attempt — this is the evidence
 // that later gets aggregated into a device_strategy_config fix.
-app.post('/mms-outcome', (req, res) => {
+app.post('/mms-outcome', publicLimiter, (req, res) => {
   const { device, carrier, strategyId, success } = req.body || {};
-  if (!device || !carrier || !strategyId || typeof success !== 'boolean') {
-    return res.status(400).json({ error: 'device, carrier, strategyId, success required' });
+  if (!isValidField(device) || !isValidField(carrier) || !isValidField(strategyId) || typeof success !== 'boolean') {
+    return res.status(400).json({ error: 'device, carrier, strategyId (max 128 chars each), success required' });
   }
   db.prepare(
     'INSERT INTO send_outcomes (device_model, carrier, strategy_id, success, created_at) VALUES (?, ?, ?, ?, ?)',
@@ -71,7 +83,7 @@ app.post('/mms-outcome', (req, res) => {
 
 // Admin-only: aggregated failure clusters for a human to review before
 // approving a new device_strategy_config row. Never auto-applied.
-app.get('/admin/failure-summary', requireAdmin, (req, res) => {
+app.get('/admin/failure-summary', adminLimiter, requireAdmin, (req, res) => {
   const rows = db
     .prepare(
       `SELECT device_model, carrier, strategy_id,
@@ -89,10 +101,10 @@ app.get('/admin/failure-summary', requireAdmin, (req, res) => {
 
 // Admin-only: approve a fix. This is the only way device_strategy_config
 // gets written — nothing here is autonomous.
-app.post('/admin/strategy-config', requireAdmin, (req, res) => {
+app.post('/admin/strategy-config', adminLimiter, requireAdmin, (req, res) => {
   const { device, carrier, strategyId, confidence } = req.body || {};
-  if (!device || !carrier || !strategyId) {
-    return res.status(400).json({ error: 'device, carrier, strategyId required' });
+  if (!isValidField(device) || !isValidField(carrier) || !isValidField(strategyId)) {
+    return res.status(400).json({ error: 'device, carrier, strategyId required (max 128 chars each)' });
   }
   db.prepare(
     `INSERT INTO device_strategy_config (device_model, carrier, strategy_id, confidence, updated_at)
